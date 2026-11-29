@@ -58,12 +58,14 @@ final class DefaultBedrockPrincipalVerifier implements BedrockPrincipalVerifier 
             Set.of("provider", "record_id", "revision", "verified_at");
 
     private final Map<String, PublicKey> keys;
+    private final PrincipalKeyResolver keyResolver;
     private final Clock clock;
     private final ReplayCache replay;
 
     DefaultBedrockPrincipalVerifier(VerifierConfiguration configuration) {
         this.clock = configuration.clock();
         this.replay = new ReplayCache(configuration.replayCapacity(), clock);
+        this.keyResolver = configuration.keyResolver();
         Map<String, PublicKey> parsed = new HashMap<>();
         configuration.publicKeys().forEach((kid, key) -> parsed.put(kid, parsePublicKey(key)));
         this.keys = Map.copyOf(parsed);
@@ -89,6 +91,7 @@ final class DefaultBedrockPrincipalVerifier implements BedrockPrincipalVerifier 
         }
 
         PublicKey key = keys.get(parsed.kid);
+        if (key == null && keyResolver != null) key = resolvedKey(parsed.kid);
         if (key == null) throw reject(PrincipalError.TRUST);
         if (!verifySignature(key, parsed.signingInput, parsed.signature)) {
             throw reject(PrincipalError.SIGNATURE);
@@ -205,6 +208,21 @@ final class DefaultBedrockPrincipalVerifier implements BedrockPrincipalVerifier 
                         expected.endpointId(), expected.organizationId(), expected.connectSessionId(),
                         expected.connectSessionNonce(), expected.sourceProtocol(),
                         expected.sourceProtocolVersion(), expected.policyRevision()));
+    }
+
+    private PublicKey resolvedKey(String kid) {
+        byte[] raw;
+        try {
+            raw = keyResolver.resolve(kid);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+        if (raw == null || raw.length != 32) return null;
+        try {
+            return parsePublicKey(raw.clone());
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
     }
 
     private static void validateTime(Claims claims, long now) throws PrincipalVerificationException {

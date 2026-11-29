@@ -42,6 +42,7 @@ import com.minekube.connect.api.packet.PacketHandlers;
 import com.minekube.connect.bedrock.BedrockAdmissionCoordinator;
 import com.minekube.connect.bedrock.BedrockIdentityKeyProvider;
 import com.minekube.connect.bedrock.BedrockIdentityReadiness;
+import com.minekube.connect.bedrock.BedrockPrincipalKeySource;
 import com.minekube.connect.bedrock.BedrockPrincipalReadiness;
 import com.minekube.connect.config.ConfigHolder;
 import com.minekube.connect.config.ConfigLoader;
@@ -153,8 +154,10 @@ public class CommonModule extends AbstractModule {
 
     @Provides
     @Singleton
-    public BedrockPrincipalReadiness bedrockPrincipalReadiness(ConfigHolder configHolder) {
-        return new BedrockPrincipalReadiness(configHolder.get());
+    public BedrockPrincipalReadiness bedrockPrincipalReadiness(
+            ConfigHolder configHolder,
+            BedrockPrincipalKeySource keySource) {
+        return new BedrockPrincipalReadiness(configHolder.get(), keySource);
     }
 
     @Provides

@@ -39,24 +39,50 @@ public final class BedrockPrincipalReadiness {
 
     private final ConnectConfig config;
     private final Clock clock;
+    private final BedrockPrincipalKeySource keySource;
 
     public BedrockPrincipalReadiness(ConnectConfig config) {
-        this(config, Clock.systemUTC());
+        this(config, Clock.systemUTC(), null);
     }
 
     BedrockPrincipalReadiness(ConnectConfig config, Clock clock) {
+        this(config, clock, null);
+    }
+
+    /**
+     * Runtime trust view: readiness must account for keys fetched from the metadata document, not
+     * only for locally pinned ones.
+     */
+    public BedrockPrincipalReadiness(
+            ConnectConfig config, BedrockPrincipalKeySource keySource) {
+        this(config, Clock.systemUTC(), keySource);
+    }
+
+    BedrockPrincipalReadiness(
+            ConnectConfig config, Clock clock, BedrockPrincipalKeySource keySource) {
         this.config = Objects.requireNonNull(config, "config");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.keySource = keySource;
     }
 
     public boolean isReady() {
         try {
             ConnectConfig.BedrockPrincipalConfig principal = config.getBedrockPrincipal();
-            return BedrockPrincipalConfiguration.from(principal).isCapable()
-                    && usablePins(principal.getPublicKeys());
+            if (!BedrockPrincipalConfiguration.from(principal).isCapable()) return false;
+            if (principal.getPublicKeys() != null && !principal.getPublicKeys().isEmpty()) {
+                return usablePins(principal.getPublicKeys());
+            }
+            return keySource != null && keySource.usable();
         } catch (RuntimeException ignored) {
             return false;
         }
+    }
+
+    /** Privacy-safe fetch state: source, last successful refresh, freshness, and the kid set. */
+    public BedrockPrincipalKeySource.TrustState trustState() {
+        return keySource == null
+                ? BedrockPrincipalKeySource.TrustState.none()
+                : keySource.state();
     }
 
     public byte[] revision() {
@@ -72,12 +98,25 @@ public final class BedrockPrincipalReadiness {
             update(digest, principal.getMetadataOrigin());
             update(digest, principal.getMetadataPath());
             update(digest, CORE_VECTOR_SHA256);
-            principal.getPublicKeys().entrySet().stream()
+            Map<String, String> pins = principal.getPublicKeys() == null
+                    ? Map.of()
+                    : principal.getPublicKeys();
+            pins.entrySet().stream()
                     .sorted(Map.Entry.comparingByKey(Comparator.naturalOrder()))
                     .forEach(entry -> {
                         update(digest, entry.getKey());
                         update(digest, entry.getValue());
                     });
+            if (keySource != null && pins.isEmpty()) {
+                update(digest, "metadata");
+                keySource.trustedKeys().entrySet().stream()
+                        .sorted(Map.Entry.comparingByKey(Comparator.naturalOrder()))
+                        .forEach(entry -> {
+                            update(digest, entry.getKey());
+                            update(digest, Base64.getUrlEncoder().withoutPadding()
+                                    .encodeToString(entry.getValue()));
+                        });
+            }
             return digest.digest();
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 unavailable");

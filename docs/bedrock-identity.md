@@ -8,7 +8,10 @@ advertise generation-2 capability.
 ## Signed principal v2
 
 New generated configuration includes `bedrock-principal.config-generation: 2` and `mode: require`,
-with an empty `public-keys` map until host integration supplies usable pins. The v2 consumer accepts
+with an empty `public-keys` map. An empty map means "zero config": the consumer fetches the frozen
+well-known document at `metadata-origin + metadata-path`
+(`/.well-known/minekube-connect/bedrock-principal-v2.json`) instead of requiring pins. The v2
+consumer accepts
 the compact signed principal only from authenticated Watch `Session` or libp2p `SessionOffer` field
 12 (`signed_bedrock_principal_v2`); a game-profile property with the reserved v2 name is rejected.
 It verifies the closed schema, Ed25519 signature, proposal bindings, time bounds, identity/link
@@ -16,7 +19,8 @@ invariants, and an atomic one-use replay key before applying the verifier-select
 A linked Java profile always takes precedence over the derived Bedrock profile.
 
 The connector advertises `bedrock-verified-principal-v2` only when generation 2 is in `require`
-mode and its trust configuration and static Ed25519 pins are usable. Watch readiness challenges
+mode and its trust configuration is capable and usable trust material is available — either usable
+static Ed25519 pins or a freshly fetched metadata document. Watch readiness challenges
 are answered on their authenticated lease. Libp2p first negotiates `kind-prefixed-v1` framing on
 a successful legacy renewal, then answers challenges on that same registration stream. Losing
 configuration, keys, framing, or the stream fails closed and suppresses operational readiness.
@@ -35,6 +39,32 @@ bedrock-principal:
   public-keys:
     "<kid>": "<canonical-unpadded-base64url-raw-ed25519-key>"
 ```
+
+Static pins are authoritative: they are the complete trust set, and a connector with pins never
+fetches the metadata document. Leave `public-keys` empty for zero-config operation.
+
+### Runtime key document (no pins)
+
+With an empty `public-keys` map the connector fetches
+`metadata-origin + metadata-path` over HTTPS. The document must carry the configured `issuer`,
+`trust_domain`, and `audience`, plus a bounded `keys` array of Ed25519 verification keys
+(`kid`, `kty: OKP`, `crv: Ed25519`, `alg: EdDSA`, `use: sig`, canonical unpadded base64url `x`,
+and a `state` of `current`, `next`, or `previous`). Any other `state` is never installed, so a
+revoked key cannot verify a principal.
+
+- `cache_max_age_seconds` (capped) bounds reuse of a fetched document; revalidation is
+  conditional on the document `ETag`, so a `304` keeps the cached keys without a body transfer.
+- An envelope whose `kid` is not in the cached document triggers one rate-limited refresh, which
+  is how a published rotation is picked up without restarting the connector.
+- A fetch is bounded to five seconds. Once a document has been fetched it keeps verifying for a
+  further bounded stale window while refreshes fail, so a slowly failing origin degrades to the
+  last good keys instead of rejecting joins; only the initial bootstrap can wait for the bounded
+  fetch.
+- With no usable pins and no reachable document, admission fails closed with
+  `METADATA_UNAVAILABLE`; the connector does not advertise `bedrock-verified-principal-v2`.
+- Readiness exposes the fetch state — source (`STATIC_PINS`, `METADATA`, `NONE`), last successful
+  refresh, freshness, and the trusted `kid` set — and the readiness revision covers the fetched
+  keys, so a rotation is visible without logging key material.
 
 Verification failures expose only the bounded `PrincipalError` category. Compact envelopes,
 nonces, replay IDs, XUIDs, and link material are excluded from exception messages, stack traces,
