@@ -11,6 +11,7 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -40,6 +41,7 @@ public final class BedrockPrincipalReadiness {
     private final ConnectConfig config;
     private final Clock clock;
     private final BedrockPrincipalKeySource keySource;
+    private final Map<Transport, Boolean> advertised = new EnumMap<>(Transport.class);
 
     public BedrockPrincipalReadiness(ConnectConfig config) {
         this(config, Clock.systemUTC(), null);
@@ -98,10 +100,28 @@ public final class BedrockPrincipalReadiness {
     public boolean advertise(Transport transport) {
         Objects.requireNonNull(transport, "transport");
         boolean ready = isReady();
-        if (!metadataSourced()) return ready;
-        if (!ready) ready = keySource.awaitUsable(BedrockPrincipalKeySource.MAX_WARM_UP) && isReady();
-        keySource.capabilityAdvertised(ready);
+        if (metadataSourced()) {
+            if (!ready) {
+                ready = keySource.awaitUsable(BedrockPrincipalKeySource.MAX_WARM_UP) && isReady();
+            }
+            keySource.capabilityAdvertised(transport, ready);
+        }
+        synchronized (advertised) {
+            advertised.put(transport, ready);
+        }
         return ready;
+    }
+
+    /**
+     * True when the last {@link #advertise} on {@code transport} no longer matches readiness, so the
+     * registration must be redone to add or withdraw {@link #CAPABILITY}. Never blocks.
+     */
+    public boolean refresh(Transport transport) {
+        Boolean last;
+        synchronized (advertised) {
+            last = advertised.get(Objects.requireNonNull(transport, "transport"));
+        }
+        return last != null && last != isReady();
     }
 
     /** Privacy-safe fetch state: source, last successful refresh, freshness, and the kid set. */

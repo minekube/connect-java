@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -111,7 +112,8 @@ public final class BedrockPrincipalKeySource implements AutoCloseable {
     private Instant forcedNotBefore = Instant.MIN;
     private Instant lastWarning;
     private Set<String> announcedKids = Set.of();
-    private boolean capabilityWithheld;
+    private final Set<BedrockPrincipalReadiness.Transport> capabilityWithheld =
+            EnumSet.noneOf(BedrockPrincipalReadiness.Transport.class);
 
     /**
      * Injection seam used by the plugin. The config is resolved lazily from {@link ConfigHolder} so
@@ -199,11 +201,16 @@ public final class BedrockPrincipalKeySource implements AutoCloseable {
     }
 
     /**
-     * Records whether the latest capability advertisement included v2. When it did not, the first
-     * refresh that obtains keys logs once that v2 is advertised only after the next reconnect.
+     * Records whether the latest advertisement on {@code transport} included v2. While one did not,
+     * the first refresh that obtains keys logs once that v2 is advertised only after a reconnect.
      */
-    synchronized void capabilityAdvertised(boolean advertised) {
-        capabilityWithheld = !advertised;
+    synchronized void capabilityAdvertised(
+            BedrockPrincipalReadiness.Transport transport, boolean advertised) {
+        if (advertised) {
+            capabilityWithheld.remove(transport);
+        } else {
+            capabilityWithheld.add(transport);
+        }
     }
 
     /** Diagnostics snapshot. Never performs a fetch. */
@@ -233,7 +240,7 @@ public final class BedrockPrincipalKeySource implements AutoCloseable {
         retryNotBefore = Instant.MIN;
         forcedNotBefore = Instant.MIN;
         announcedKids = Set.of();
-        capabilityWithheld = false;
+        capabilityWithheld.clear();
         notifyAll();
     }
 
@@ -350,12 +357,12 @@ public final class BedrockPrincipalKeySource implements AutoCloseable {
             logger.info("Bedrock principal v2 verifier keys obtained from the metadata document"
                     + " (kids: {})", String.join(", ", kids));
         }
-        if (capabilityWithheld) {
-            capabilityWithheld = false;
+        if (!capabilityWithheld.isEmpty()) {
             logger.warn("Bedrock principal v2 keys are now available, but the current Connect"
-                    + " registration did not advertise " + BedrockPrincipalReadiness.CAPABILITY
+                    + " registration ({}) did not advertise " + BedrockPrincipalReadiness.CAPABILITY
                     + " because the key metadata was unavailable when it connected; it is"
-                    + " advertised after the next reconnect");
+                    + " advertised after the next reconnect", capabilityWithheld.toString());
+            capabilityWithheld.clear();
         }
     }
 

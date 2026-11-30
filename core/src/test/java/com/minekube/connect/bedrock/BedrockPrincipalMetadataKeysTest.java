@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -455,8 +456,58 @@ class BedrockPrincipalMetadataKeysTest {
 
             now.set(now.get().plusSeconds(6));
             assertTrue(keys.awaitUsable(Duration.ofSeconds(5)));
-            verify(logger, times(1)).warn(contains("advertised after the next reconnect"));
+            verify(logger, times(1)).warn(
+                    contains("advertised after the next reconnect"), eq("[LIBP2P]"));
             assertTrue(readiness.advertise(BedrockPrincipalReadiness.Transport.LIBP2P));
+        }
+    }
+
+    @Test
+    void withheldCapabilityIsTrackedPerTransport() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setResponseCode(503));
+            server.enqueue(new MockResponse().setBody(metadata(300, entry(KID, KEY, "current"))));
+            BedrockPrincipalKeySource keys = backgroundKeys(server, config(Map.of()));
+            BedrockPrincipalReadiness readiness = new BedrockPrincipalReadiness(
+                    config(Map.of()), fixedClock(verificationTime), keys);
+
+            assertFalse(readiness.advertise(BedrockPrincipalReadiness.Transport.WATCH));
+            // A libp2p registration that advertised must not clear the Watch's withheld state.
+            keys.capabilityAdvertised(BedrockPrincipalReadiness.Transport.LIBP2P, true);
+
+            now.set(now.get().plusSeconds(6));
+            assertTrue(keys.awaitUsable(Duration.ofSeconds(5)));
+            verify(logger, times(1)).warn(
+                    contains("advertised after the next reconnect"), eq("[WATCH]"));
+        }
+    }
+
+    @Test
+    void readinessRefreshFlagsAdvertisementsThatNoLongerMatchKeyAvailability() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setResponseCode(503));
+            server.enqueue(new MockResponse().setBody(metadata(300, entry(KID, KEY, "current"))));
+            for (int i = 0; i < 4; i++) server.enqueue(new MockResponse().setResponseCode(503));
+            BedrockPrincipalKeySource keys = backgroundKeys(server, config(Map.of()));
+            BedrockPrincipalReadiness readiness = new BedrockPrincipalReadiness(
+                    config(Map.of()), fixedClock(verificationTime), keys);
+            BedrockPrincipalReadiness.Transport watch = BedrockPrincipalReadiness.Transport.WATCH;
+
+            assertFalse(readiness.refresh(watch), "nothing advertised yet: nothing to redo");
+            assertFalse(readiness.advertise(watch));
+            assertFalse(readiness.refresh(watch));
+
+            // Keys arrive after the registration withheld v2: up-flip.
+            now.set(now.get().plusSeconds(6));
+            assertTrue(keys.awaitUsable(Duration.ofSeconds(5)));
+            assertTrue(readiness.refresh(watch));
+            assertTrue(readiness.advertise(watch));
+            assertFalse(readiness.refresh(watch));
+            assertFalse(readiness.refresh(BedrockPrincipalReadiness.Transport.LIBP2P));
+
+            // Refreshes keep failing until the stale window closes: down-flip.
+            now.set(now.get().plusSeconds(300 + 600));
+            assertTrue(readiness.refresh(watch));
         }
     }
 

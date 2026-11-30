@@ -78,8 +78,10 @@ principal there, and `require` mode then refuses every Bedrock join.
 - The only blocking wait is a bounded warm-up of at most five seconds while the Watch connection
   or libp2p registration is being built, so a starting connector advertises
   `bedrock-verified-principal-v2` as soon as the document is obtainable. If no keys were
-  available then, the capability is advertised after the next reconnect, and the connector logs
-  one warning when keys arrive later.
+  available then, the connector logs one warning per withheld transport when keys arrive. The
+  Watch connection reconnects within about five seconds whenever key availability no longer
+  matches what it advertised (keys arrived, or the stale window closed); a libp2p registration
+  picks the change up when it next registers.
 - With no usable pins and no usable document, admission fails closed with
   `METADATA_UNAVAILABLE`; the connector does not advertise `bedrock-verified-principal-v2`.
   A failed fetch or rejected document is logged as a rate-limited warning, and the first key set
