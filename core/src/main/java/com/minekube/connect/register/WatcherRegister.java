@@ -34,6 +34,7 @@ import com.minekube.connect.api.logger.ConnectLogger;
 import com.minekube.connect.bedrock.BedrockAdmissionCoordinator;
 import com.minekube.connect.bedrock.BedrockIdentityReadiness;
 import com.minekube.connect.bedrock.BedrockIdentityReadiness.Transport;
+import com.minekube.connect.bedrock.BedrockPrincipalReadiness;
 import com.minekube.connect.network.netty.LocalSession;
 import com.minekube.connect.tunnel.Tunneler;
 import com.minekube.connect.tunnel.p2p.Libp2pEndpoint;
@@ -67,6 +68,7 @@ public class WatcherRegister {
     @Inject private SimpleConnectApi api;
     @Inject private Libp2pEndpoint libp2pEndpoint;
     @Inject private BedrockIdentityReadiness bedrockIdentityReadiness;
+    @Inject private BedrockPrincipalReadiness bedrockPrincipalReadiness;
     @Inject private BedrockAdmissionCoordinator admissionCoordinator;
 
     // volatile: written from injection thread (start/stop) and read from the
@@ -110,7 +112,13 @@ public class WatcherRegister {
     }
 
     private void refreshWatchReadiness() {
-        if (bedrockIdentityReadiness != null && bedrockIdentityReadiness.refresh(Transport.WATCH)) {
+        boolean identityChanged = bedrockIdentityReadiness != null
+                && bedrockIdentityReadiness.refresh(Transport.WATCH);
+        // Signed principal v2 keys can arrive after (or expire during) a connection; reconnect so
+        // the Connect-Capabilities header matches what this connector can verify.
+        boolean principalChanged = bedrockPrincipalReadiness != null
+                && bedrockPrincipalReadiness.refresh(BedrockPrincipalReadiness.Transport.WATCH);
+        if (identityChanged || principalChanged) {
             watch();
         }
     }

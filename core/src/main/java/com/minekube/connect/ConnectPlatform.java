@@ -36,6 +36,7 @@ import com.minekube.connect.api.inject.PlatformInjector;
 import com.minekube.connect.api.logger.ConnectLogger;
 import com.minekube.connect.api.packet.PacketHandlers;
 import com.minekube.connect.bedrock.BedrockAdmissionCoordinator;
+import com.minekube.connect.bedrock.BedrockPrincipalKeySource;
 import com.minekube.connect.config.ConfigHolder;
 import com.minekube.connect.config.ConfigLoader;
 import com.minekube.connect.config.ConnectConfig;
@@ -65,6 +66,7 @@ public class ConnectPlatform {
 
     private ConnectConfig config;
     private Injector guice;
+    private BedrockPrincipalKeySource principalKeys;
 
     public ConnectPlatform(
             ConnectApi api,
@@ -99,7 +101,9 @@ public class ConnectPlatform {
             @Named("dataDirectory") Path dataDirectory,
             ConfigLoader configLoader,
             ConfigHolder configHolder,
-            PacketHandlers packetHandlers) {
+            PacketHandlers packetHandlers,
+            BedrockPrincipalKeySource principalKeys) {
+        this.principalKeys = principalKeys;
 
         if (!Files.isDirectory(dataDirectory)) {
             try {
@@ -181,7 +185,13 @@ public class ConnectPlatform {
             try {
                 admissionCoordinator.close();
             } finally {
-                guice.getInstance(CommonPlatformInjector.class).shutdown();
+                try {
+                    // Stops the background key refresh thread; the parent-scoped key source
+                    // restarts it lazily on first use after a reload.
+                    if (principalKeys != null) principalKeys.close();
+                } finally {
+                    guice.getInstance(CommonPlatformInjector.class).shutdown();
+                }
             }
         }
         return true;

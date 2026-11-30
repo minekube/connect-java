@@ -1,6 +1,7 @@
 package com.minekube.connect.register;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
@@ -10,6 +11,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -25,6 +27,15 @@ import com.minekube.connect.bedrock.BedrockIdentityKeyProvider;
 import com.minekube.connect.bedrock.BedrockIdentityReadiness;
 import com.minekube.connect.bedrock.BedrockIdentityReadiness.Transport;
 import com.minekube.connect.bedrock.VerifiedBedrockIdentityRegistry;
+import com.minekube.connect.bedrock.BedrockPrincipalKeySource;
+import com.minekube.connect.bedrock.BedrockPrincipalReadiness;
+import com.minekube.connect.config.ConfigHolder;
+import com.minekube.connect.tunnel.SessionDialGuard;
+import java.util.concurrent.TimeUnit;
+import okhttp3.Request;
+import okhttp3.WebSocketListener;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
 import com.minekube.connect.config.ConnectConfig;
 import com.minekube.connect.tunnel.p2p.Libp2pEndpoint;
 import com.minekube.connect.tunnel.Tunneler;
@@ -135,6 +146,100 @@ class WatcherRegisterTest {
 
         verify(fixture.watchClient, times(2)).watch(any(Watcher.class));
         verify(webSocket).close(1000, "watcher is reconnecting");
+    }
+
+    @Test
+    void principalKeysArrivingAfterConnectReconnectWatchWithTheV2Capability() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            // The warm-up fetch fails, so the first Watch connection withholds v2; the key
+            // source's background retry then obtains the keys.
+            server.enqueue(new MockResponse().setResponseCode(503));
+            server.enqueue(new MockResponse().setBody(principalMetadata()));
+            ConnectConfig config = principalConfig();
+            ConfigHolder holder = new ConfigHolder();
+            holder.set(config);
+            OkHttpClient routed = new OkHttpClient.Builder().addInterceptor(chain -> chain.proceed(
+                    chain.request().newBuilder()
+                            .url(server.url(chain.request().url().encodedPath()))
+                            .build())).build();
+            BedrockPrincipalKeySource keys = new BedrockPrincipalKeySource(
+                    holder, routed, mock(ConnectLogger.class));
+            try {
+                BedrockPrincipalReadiness readiness = new BedrockPrincipalReadiness(config, keys);
+                OkHttpClient watchHttp = mock(OkHttpClient.class);
+                when(watchHttp.newWebSocket(any(Request.class), any(WebSocketListener.class)))
+                        .thenReturn(mock(WebSocket.class));
+                Fixture fixture = newFixture();
+                inject(fixture.register, "watchClient", new WatchClient(
+                        watchHttp,
+                        config,
+                        new BedrockIdentityReadiness(config,
+                                new BedrockIdentityKeyProvider(config, new OkHttpClient())),
+                        readiness,
+                        null,
+                        new SessionDialGuard()));
+                inject(fixture.register, "bedrockPrincipalReadiness", readiness);
+                register = fixture.register;
+                register.start();
+
+                invokeRefreshWatchReadiness(register);
+                List<Request> watches = watchRequests(watchHttp, 1);
+                assertFalse(capabilities(watches.get(0)).contains(BedrockPrincipalReadiness.CAPABILITY));
+
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                while (!readiness.isReady() && System.nanoTime() < deadline) {
+                    Thread.sleep(50);
+                }
+                assertTrue(readiness.isReady(), "the background retry obtains the keys");
+                // The periodic readiness check may have reconnected already; either way the
+                // latest connection advertises v2.
+                invokeRefreshWatchReadiness(register);
+                watches = watchRequests(watchHttp, 2);
+                assertTrue(capabilities(watches.get(watches.size() - 1))
+                        .contains(BedrockPrincipalReadiness.CAPABILITY));
+
+                invokeRefreshWatchReadiness(register);
+                assertEquals(watches.size(), watchRequests(watchHttp, 2).size(),
+                        "an unchanged advertisement does not reconnect again");
+            } finally {
+                keys.close();
+            }
+        }
+    }
+
+    private static List<Request> watchRequests(OkHttpClient watchHttp, int minimum) {
+        ArgumentCaptor<Request> requests = ArgumentCaptor.forClass(Request.class);
+        verify(watchHttp, atLeast(minimum)).newWebSocket(
+                requests.capture(), any(WebSocketListener.class));
+        return requests.getAllValues();
+    }
+
+    private static List<String> capabilities(Request request) {
+        return request.headers("Connect-Capabilities");
+    }
+
+    private static ConnectConfig principalConfig() throws Exception {
+        ConnectConfig config = new ConnectConfig();
+        Object principal = config.getBedrockPrincipal();
+        setField(principal, "configGeneration", 2);
+        setField(principal, "mode", "require");
+        setField(principal, "issuer", "minekube-connect-test");
+        setField(principal, "trustDomain", "urn:minekube:connect:test:corpus-v2");
+        setField(principal, "audience", "urn:minekube:connect:test:bedrock-principal:v2");
+        setField(principal, "metadataOrigin", "https://metadata.example");
+        setField(principal, "publicKeys", Map.of());
+        return config;
+    }
+
+    private static String principalMetadata() {
+        return "{\"issuer\":\"minekube-connect-test\","
+                + "\"trust_domain\":\"urn:minekube:connect:test:corpus-v2\","
+                + "\"audience\":\"urn:minekube:connect:test:bedrock-principal:v2\","
+                + "\"cache_max_age_seconds\":300,"
+                + "\"keys\":[{\"kid\":\"connect-v2-test\",\"kty\":\"OKP\","
+                + "\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"sig\","
+                + "\"x\":\"diQm8c6MI-Zwn1nie8hq4wqf3mYLuI96uJBC6NHCTDg\","
+                + "\"state\":\"current\"}]}";
     }
 
     @Test

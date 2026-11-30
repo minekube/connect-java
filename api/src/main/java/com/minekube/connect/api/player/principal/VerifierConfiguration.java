@@ -9,6 +9,7 @@ import java.util.Objects;
 /** Immutable verifier dependencies. Static keys are keyed by the frozen non-secret JWS kid. */
 public final class VerifierConfiguration {
     private final Map<String, byte[]> publicKeys;
+    private final PrincipalKeyResolver keyResolver;
     private final Clock clock;
     private final int replayCapacity;
 
@@ -16,6 +17,7 @@ public final class VerifierConfiguration {
         Map<String, byte[]> keys = new LinkedHashMap<>();
         builder.publicKeys.forEach((kid, key) -> keys.put(kid, key.clone()));
         this.publicKeys = Collections.unmodifiableMap(keys);
+        this.keyResolver = builder.keyResolver;
         this.clock = builder.clock;
         this.replayCapacity = builder.replayCapacity;
     }
@@ -32,9 +34,11 @@ public final class VerifierConfiguration {
 
     Clock clock() { return clock; }
     int replayCapacity() { return replayCapacity; }
+    PrincipalKeyResolver keyResolver() { return keyResolver; }
 
     public static final class Builder {
         private final Map<String, byte[]> publicKeys = new LinkedHashMap<>();
+        private PrincipalKeyResolver keyResolver;
         private Clock clock = Clock.systemUTC();
         private int replayCapacity = 65_536;
 
@@ -50,6 +54,15 @@ public final class VerifierConfiguration {
 
         public Builder clock(Clock clock) {
             this.clock = Objects.requireNonNull(clock, "clock");
+            return this;
+        }
+
+        /**
+         * Supplies keys for envelope kids that are not covered by the static pins. Static pins
+         * always win; this hook is never consulted for a kid that was configured explicitly.
+         */
+        public Builder keyResolver(PrincipalKeyResolver keyResolver) {
+            this.keyResolver = Objects.requireNonNull(keyResolver, "keyResolver");
             return this;
         }
 

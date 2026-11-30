@@ -11,6 +11,7 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -39,24 +40,95 @@ public final class BedrockPrincipalReadiness {
 
     private final ConnectConfig config;
     private final Clock clock;
+    private final BedrockPrincipalKeySource keySource;
+    private final Map<Transport, Boolean> advertised = new EnumMap<>(Transport.class);
 
     public BedrockPrincipalReadiness(ConnectConfig config) {
-        this(config, Clock.systemUTC());
+        this(config, Clock.systemUTC(), null);
     }
 
     BedrockPrincipalReadiness(ConnectConfig config, Clock clock) {
+        this(config, clock, null);
+    }
+
+    /**
+     * Runtime trust view: readiness must account for keys fetched from the metadata document, not
+     * only for locally pinned ones.
+     */
+    public BedrockPrincipalReadiness(
+            ConnectConfig config, BedrockPrincipalKeySource keySource) {
+        this(config, Clock.systemUTC(), keySource);
+    }
+
+    BedrockPrincipalReadiness(
+            ConnectConfig config, Clock clock, BedrockPrincipalKeySource keySource) {
         this.config = Objects.requireNonNull(config, "config");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.keySource = keySource;
+    }
+
+    private boolean metadataSourced() {
+        try {
+            ConnectConfig.BedrockPrincipalConfig principal = config.getBedrockPrincipal();
+            return keySource != null
+                    && BedrockPrincipalConfiguration.from(principal).isCapable()
+                    && (principal.getPublicKeys() == null || principal.getPublicKeys().isEmpty());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     public boolean isReady() {
         try {
             ConnectConfig.BedrockPrincipalConfig principal = config.getBedrockPrincipal();
-            return BedrockPrincipalConfiguration.from(principal).isCapable()
-                    && usablePins(principal.getPublicKeys());
+            if (!BedrockPrincipalConfiguration.from(principal).isCapable()) return false;
+            if (principal.getPublicKeys() != null && !principal.getPublicKeys().isEmpty()) {
+                return usablePins(principal.getPublicKeys());
+            }
+            return keySource != null && keySource.usable();
         } catch (RuntimeException ignored) {
             return false;
         }
+    }
+
+    /**
+     * Whether a registration about to be sent may advertise {@link #CAPABILITY}. With metadata-sourced
+     * keys this first waits a bounded time (at most five seconds) for an in-flight key fetch, so a
+     * fresh connector advertises v2 as soon as keys are obtainable. Blocking: call it only while
+     * building a Watch connection or libp2p registration, never on the join path.
+     */
+    public boolean advertise(Transport transport) {
+        Objects.requireNonNull(transport, "transport");
+        boolean ready = isReady();
+        if (metadataSourced()) {
+            if (!ready) {
+                ready = keySource.awaitUsable(BedrockPrincipalKeySource.MAX_WARM_UP) && isReady();
+            }
+            keySource.capabilityAdvertised(transport, ready);
+        }
+        synchronized (advertised) {
+            advertised.put(transport, ready);
+        }
+        return ready;
+    }
+
+    /**
+     * True when the last {@link #advertise} on {@code transport} no longer matches readiness, so the
+     * registration must be redone to add or withdraw {@link #CAPABILITY}. Never blocks.
+     */
+    public boolean refresh(Transport transport) {
+        Boolean last;
+        synchronized (advertised) {
+            last = advertised.get(Objects.requireNonNull(transport, "transport"));
+        }
+        return last != null && last != isReady();
+    }
+
+    /** Privacy-safe fetch state: source, last successful refresh, freshness, and the kid set. */
+    public BedrockPrincipalKeySource.TrustState trustState() {
+        return keySource == null
+                ? BedrockPrincipalKeySource.TrustState.none()
+                : keySource.state();
     }
 
     public byte[] revision() {
@@ -72,12 +144,19 @@ public final class BedrockPrincipalReadiness {
             update(digest, principal.getMetadataOrigin());
             update(digest, principal.getMetadataPath());
             update(digest, CORE_VECTOR_SHA256);
-            principal.getPublicKeys().entrySet().stream()
+            Map<String, String> pins = principal.getPublicKeys() == null
+                    ? Map.of()
+                    : principal.getPublicKeys();
+            pins.entrySet().stream()
                     .sorted(Map.Entry.comparingByKey(Comparator.naturalOrder()))
                     .forEach(entry -> {
                         update(digest, entry.getKey());
                         update(digest, entry.getValue());
                     });
+            // Metadata-sourced keys contribute only a fixed source marker next to the configured
+            // scope hashed above. Connectors of one endpoint fetch at different moments during a
+            // rotation, and the edge requires equal revisions across the fleet.
+            if (pins.isEmpty()) update(digest, "metadata");
             return digest.digest();
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 unavailable");

@@ -108,7 +108,8 @@ public class WatchClient {
         if (bedrockIdentityReadiness.observe(Transport.WATCH)) {
             request.header(CAPABILITIES_HEADER, BedrockIdentityReadiness.CAPABILITY);
         }
-        if (bedrockPrincipalReadiness.isReady()) {
+        // Bounded warm-up (at most five seconds) so the header reflects obtainable metadata keys.
+        if (bedrockPrincipalReadiness.advertise(BedrockPrincipalReadiness.Transport.WATCH)) {
             request.addHeader(CAPABILITIES_HEADER, BedrockPrincipalReadiness.CAPABILITY);
         }
 

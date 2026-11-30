@@ -33,20 +33,31 @@ public final class BedrockPrincipalConsumer {
     private static final int MAX_ENVELOPE_BYTES = 16 * 1024;
     private final Supplier<ConnectConfig> config;
     private final Clock clock;
-    private BedrockPrincipalVerifier verifier;
+    private final BedrockPrincipalKeySource keySource;
+    private volatile BedrockPrincipalVerifier verifier;
+    private volatile boolean remoteKeys;
 
     @Inject
-    public BedrockPrincipalConsumer(ConfigHolder configHolder) {
-        this(Objects.requireNonNull(configHolder, "configHolder")::get, Clock.systemUTC());
+    public BedrockPrincipalConsumer(
+            ConfigHolder configHolder, BedrockPrincipalKeySource keySource) {
+        this(Objects.requireNonNull(configHolder, "configHolder")::get, Clock.systemUTC(),
+                keySource);
     }
 
     BedrockPrincipalConsumer(ConnectConfig config, Clock clock) {
-        this(() -> Objects.requireNonNull(config, "config"), clock);
+        this(config, clock, null);
     }
 
-    private BedrockPrincipalConsumer(Supplier<ConnectConfig> config, Clock clock) {
+    BedrockPrincipalConsumer(
+            ConnectConfig config, Clock clock, BedrockPrincipalKeySource keySource) {
+        this(() -> Objects.requireNonNull(config, "config"), clock, keySource);
+    }
+
+    private BedrockPrincipalConsumer(
+            Supplier<ConnectConfig> config, Clock clock, BedrockPrincipalKeySource keySource) {
         this.config = Objects.requireNonNull(config, "config");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.keySource = keySource;
     }
 
     public Optional<VerifiedBedrockPrincipal> verify(Session session) {
@@ -98,7 +109,9 @@ public final class BedrockPrincipalConsumer {
             if (envelope.size() > MAX_ENVELOPE_BYTES) {
                 throw new BedrockPrincipalAdmissionException(PrincipalError.MALFORMED);
             }
-            return Optional.of(verifier().verifyAndConsume(
+            BedrockPrincipalVerifier active = verifier();
+            requireTrustMaterial();
+            return Optional.of(active.verifyAndConsume(
                     SignedPrincipalEnvelope.of(strictUtf8(envelope.toByteArray())),
                     expected));
         } catch (PrincipalVerificationException error) {
@@ -119,23 +132,42 @@ public final class BedrockPrincipalConsumer {
         if (principalConfig == null) {
             throw new BedrockPrincipalAdmissionException(PrincipalError.READINESS);
         }
-        VerifierConfiguration.Builder configuration = VerifierConfiguration.builder().clock(clock);
         Map<String, String> pins = principalConfig.getPublicKeys();
-        if (pins == null || pins.isEmpty()) {
+        boolean hasPins = pins != null && !pins.isEmpty();
+        if (!hasPins && (keySource == null || !keySource.usable())) {
+            // Zero-config means absent pins are filled from the metadata document. Unreachable
+            // metadata is a named, fail-closed condition rather than an ordinary trust failure.
             throw new BedrockPrincipalAdmissionException(PrincipalError.METADATA_UNAVAILABLE);
         }
+        VerifierConfiguration.Builder configuration = VerifierConfiguration.builder().clock(clock);
         try {
-            pins.forEach((kid, encoded) -> {
-                byte[] decoded = Base64.getUrlDecoder().decode(encoded);
-                if (!Base64.getUrlEncoder().withoutPadding().encodeToString(decoded).equals(encoded)) {
-                    throw new IllegalArgumentException();
-                }
-                configuration.publicKey(kid, decoded);
-            });
-            verifier = BedrockPrincipalVerifierFactory.create(configuration.build());
-            return verifier;
+            if (hasPins) {
+                pins.forEach((kid, encoded) -> {
+                    byte[] decoded = Base64.getUrlDecoder().decode(encoded);
+                    if (!Base64.getUrlEncoder().withoutPadding().encodeToString(decoded).equals(encoded)) {
+                        throw new IllegalArgumentException();
+                    }
+                    configuration.publicKey(kid, decoded);
+                });
+            } else {
+                // Static pins always win. The resolver is only the fallback for a rotating key set
+                // published by the metadata document; the verifier (and its replay cache) stays one
+                // instance across rotations.
+                configuration.keyResolver(keySource::resolve);
+            }
+            BedrockPrincipalVerifier created = BedrockPrincipalVerifierFactory.create(
+                    configuration.build());
+            remoteKeys = !hasPins;
+            verifier = created;
+            return created;
         } catch (RuntimeException ignored) {
             throw new BedrockPrincipalAdmissionException(PrincipalError.TRUST);
+        }
+    }
+
+    private void requireTrustMaterial() {
+        if (remoteKeys && (keySource == null || !keySource.usable())) {
+            throw new BedrockPrincipalAdmissionException(PrincipalError.METADATA_UNAVAILABLE);
         }
     }
 
