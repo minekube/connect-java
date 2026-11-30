@@ -327,7 +327,8 @@ final class Libp2pEndpointRuntime {
     }
 
     private List<String> framedPrincipalCapabilities(List<String> legacy) {
-        if (bedrockPrincipalReadiness == null || !bedrockPrincipalReadiness.isReady()) {
+        if (bedrockPrincipalReadiness == null
+                || !bedrockPrincipalReadiness.advertise(BedrockPrincipalReadiness.Transport.LIBP2P)) {
             return legacy;
         }
         List<String> framed = new ArrayList<>(legacy);

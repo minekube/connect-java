@@ -65,6 +65,17 @@ public final class BedrockPrincipalReadiness {
         this.keySource = keySource;
     }
 
+    private boolean metadataSourced() {
+        try {
+            ConnectConfig.BedrockPrincipalConfig principal = config.getBedrockPrincipal();
+            return keySource != null
+                    && BedrockPrincipalConfiguration.from(principal).isCapable()
+                    && (principal.getPublicKeys() == null || principal.getPublicKeys().isEmpty());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
     public boolean isReady() {
         try {
             ConnectConfig.BedrockPrincipalConfig principal = config.getBedrockPrincipal();
@@ -76,6 +87,21 @@ public final class BedrockPrincipalReadiness {
         } catch (RuntimeException ignored) {
             return false;
         }
+    }
+
+    /**
+     * Whether a registration about to be sent may advertise {@link #CAPABILITY}. With metadata-sourced
+     * keys this first waits a bounded time (at most five seconds) for an in-flight key fetch, so a
+     * fresh connector advertises v2 as soon as keys are obtainable. Blocking: call it only while
+     * building a Watch connection or libp2p registration, never on the join path.
+     */
+    public boolean advertise(Transport transport) {
+        Objects.requireNonNull(transport, "transport");
+        boolean ready = isReady();
+        if (!metadataSourced()) return ready;
+        if (!ready) ready = keySource.awaitUsable(BedrockPrincipalKeySource.MAX_WARM_UP) && isReady();
+        keySource.capabilityAdvertised(ready);
+        return ready;
     }
 
     /** Privacy-safe fetch state: source, last successful refresh, freshness, and the kid set. */
@@ -107,16 +133,10 @@ public final class BedrockPrincipalReadiness {
                         update(digest, entry.getKey());
                         update(digest, entry.getValue());
                     });
-            if (keySource != null && pins.isEmpty()) {
-                update(digest, "metadata");
-                keySource.trustedKeys().entrySet().stream()
-                        .sorted(Map.Entry.comparingByKey(Comparator.naturalOrder()))
-                        .forEach(entry -> {
-                            update(digest, entry.getKey());
-                            update(digest, Base64.getUrlEncoder().withoutPadding()
-                                    .encodeToString(entry.getValue()));
-                        });
-            }
+            // Metadata-sourced keys contribute only a fixed source marker next to the configured
+            // scope hashed above. Connectors of one endpoint fetch at different moments during a
+            // rotation, and the edge requires equal revisions across the fleet.
+            if (pins.isEmpty()) update(digest, "metadata");
             return digest.digest();
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 unavailable");
