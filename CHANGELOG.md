@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/minekube/connect-java/compare/0.15.20...0.16.0) (2026-11-30)
+
+
+### Features
+
+* **core:** fetch Bedrock principal v2 verifier keys from the metadata document ([#186](https://github.com/minekube/connect-java/issues/186)) ([20ef015](https://github.com/minekube/connect-java/commit/20ef01561640010a2cf5cd34ba4776e64cf9b7b4))
+
 ## [0.15.20](https://github.com/minekube/connect-java/compare/0.15.19...0.15.20) (2026-11-24)
 
 
