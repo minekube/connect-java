@@ -83,7 +83,7 @@ public class ClassNames {
     @Nullable public static final Method CALL_PLAYER_PRE_LOGIN_EVENTS;
     @Nullable public static final Method START_CLIENT_VERIFICATION;
 
-    public static final Field BUNGEE;
+    public static final BooleanSupplier BUNGEE_SUPPORT;
 
     public static final boolean IS_FOLIA;
     public static final boolean IS_PRE_1_20_2;
@@ -233,14 +233,23 @@ public class ClassNames {
              if (IS_POST_LOGIN_HANDLER) {
                 makeAccessible(CALL_PLAYER_PRE_LOGIN_EVENTS);
 
-                // Try Mojang mappings first (Paper 1.20.5+), then fall back to obfuscated name
-                Method startClientVerificationMethod = getMethod(LOGIN_LISTENER, "startClientVerification", GameProfile.class);
+                // Try Mojang mappings first (Paper 1.20.5+), then the 26.4+ offline rename, then
+                // fall back to obfuscated name. Minecraft 26.4 (Paper 26.4+) renamed the offline
+                // verification entry point to startOfflineClientVerification(GameProfile); the
+                // 1.20.4-26.3 name, startClientVerification(GameProfile), no longer exists there.
+                Method startClientVerificationMethod = getMethod(
+                        LOGIN_LISTENER, "startClientVerification", GameProfile.class);
+                if (startClientVerificationMethod == null) {
+                    startClientVerificationMethod = getMethod(
+                            LOGIN_LISTENER, "startOfflineClientVerification", GameProfile.class);
+                }
                 if (startClientVerificationMethod == null) {
                     startClientVerificationMethod = getMethod(LOGIN_LISTENER, "b", GameProfile.class);
                 }
                 START_CLIENT_VERIFICATION = startClientVerificationMethod;
                 checkNotNull(START_CLIENT_VERIFICATION,
                         "ServerLoginPacketListenerImpl#startClientVerification(GameProfile)",
+                        "ServerLoginPacketListenerImpl#startOfflineClientVerification(GameProfile)",
                         "LoginListener#b(GameProfile)");
                 makeAccessible(START_CLIENT_VERIFICATION);
 
@@ -279,10 +288,16 @@ public class ClassNames {
             }
 
             // ProxyUtils
-            Class<?> spigotConfig = getRequiredClass("SpigotConfig", "org.spigotmc.SpigotConfig");
-
-            BUNGEE = getField(spigotConfig, "bungee");
-            checkNotNull(BUNGEE, "SpigotConfig#bungee");
+            // Paper 26.4+ removed SpigotConfig; bungeecord forwarding then lives in the paper
+            // config (proxies.bungeeCord.enabled), next to the velocity switch below.
+            Class<?> spigotConfig = getClassSilently("org.spigotmc.SpigotConfig");
+            BooleanSupplier bungeeSupport = null;
+            if (spigotConfig != null) {
+                Field spigotBungee = getField(spigotConfig, "bungee");
+                if (spigotBungee != null) {
+                    bungeeSupport = () -> castedStaticBooleanValue(spigotBungee);
+                }
+            }
 
             Class<?> paperConfigNew = getClassSilently(
                     "io.papermc.paper.configuration.GlobalConfiguration");
@@ -292,6 +307,18 @@ public class ClassNames {
                         "GlobalConfiguration#get()");
                 Field paperConfigProxies = checkNotNull(getField(paperConfigNew, "proxies"),
                         "GlobalConfiguration#proxies");
+                Field paperBungeeCord = getField(paperConfigProxies.getType(), "bungeeCord");
+                Field paperBungeeEnabled = paperBungeeCord == null
+                        ? null
+                        : getField(paperBungeeCord.getType(), "enabled");
+                if (paperBungeeEnabled != null) {
+                    bungeeSupport = () -> {
+                        Object paperConfigInstance = invoke(null, paperConfigGet);
+                        Object proxiesInstance = getValue(paperConfigInstance, paperConfigProxies);
+                        Object bungeeInstance = getValue(proxiesInstance, paperBungeeCord);
+                        return getBooleanValue(bungeeInstance, paperBungeeEnabled);
+                    };
+                }
                 Field paperConfigVelocity = checkNotNull(
                         getField(paperConfigProxies.getType(), "velocity"),
                         "Proxies#velocity");
@@ -318,6 +345,11 @@ public class ClassNames {
                     PAPER_VELOCITY_SUPPORT = null;
                 }
             }
+
+            BUNGEE_SUPPORT = checkNotNull(bungeeSupport,
+                    "SpigotConfig#bungee",
+                    "SpigotConfig#bungee",
+                    "GlobalConfiguration#proxies.bungeeCord.enabled");
 
             IS_FOLIA = ReflectionUtils.getClassSilently(
                     "io.papermc.paper.threadedregions.RegionizedServer"

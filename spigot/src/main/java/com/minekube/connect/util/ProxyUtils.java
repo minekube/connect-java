@@ -32,7 +32,7 @@ public final class ProxyUtils {
     }
 
     public static boolean isBungeeData() {
-        return ReflectionUtils.castedStaticBooleanValue(ClassNames.BUNGEE);
+        return ClassNames.BUNGEE_SUPPORT.getAsBoolean();
     }
 
     public static boolean isVelocitySupport() {
