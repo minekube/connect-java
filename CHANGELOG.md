@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.1](https://github.com/minekube/connect-java/compare/0.16.0...0.16.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **spigot:** support Paper 26.4+ login listener rename and SpigotConfig removal ([#196](https://github.com/minekube/connect-java/issues/196)) ([385a9ef](https://github.com/minekube/connect-java/commit/385a9ef13277578ffb33787684ef66bbc7dfe015))
+
 ## [0.16.0](https://github.com/minekube/connect-java/compare/0.15.20...0.16.0) (2026-11-30)
 
 
