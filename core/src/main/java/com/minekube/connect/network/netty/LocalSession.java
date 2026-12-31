@@ -283,6 +283,8 @@ public final class LocalSession {
         @Getter(lombok.AccessLevel.NONE)
         private final AtomicReference<String> closeInitiator = new AtomicReference<>();
 
+        private static final String UNKNOWN_CALLER = "unknown";
+
         @Getter(lombok.AccessLevel.NONE)
         private final AtomicReference<String> closeCaller = new AtomicReference<>();
 
@@ -303,13 +305,16 @@ public final class LocalSession {
 
         /**
          * Remembers the code that closes the server's end of the channel, called from within that
-         * close. The first one that can be named wins: it is the cause.
+         * close. The first one wins: it is the cause.
+         *
+         * @param closing whether the channel closes right now, and is not only asked to. Whoever
+         *                comes later is not the cause then, also if this one cannot be named.
          */
-        void noteCloseCaller() {
+        void noteCloseCaller(boolean closing) {
             if (closeCaller.get() == null) {
                 String caller = CloseCaller.describe();
-                if (!caller.isEmpty()) {
-                    closeCaller.compareAndSet(null, caller);
+                if (!caller.isEmpty() || closing) {
+                    closeCaller.compareAndSet(null, caller.isEmpty() ? UNKNOWN_CALLER : caller);
                 }
             }
         }
@@ -317,7 +322,7 @@ public final class LocalSession {
         /** Who closed the server's end, or "unknown". Only meaningful for a local close. */
         String closeCaller() {
             String caller = closeCaller.get();
-            return caller != null ? caller : "unknown";
+            return caller != null ? caller : UNKNOWN_CALLER;
         }
 
         String closeInitiator() {

@@ -57,7 +57,7 @@ public class LocalChannelWrapper extends LocalChannel {
     /** Every close ends here, also one that a handler asked its own context for. */
     @Override
     protected void doClose() throws Exception {
-        wrapper.noteCloseCaller();
+        wrapper.noteCloseCaller(true);
         super.doClose();
     }
 

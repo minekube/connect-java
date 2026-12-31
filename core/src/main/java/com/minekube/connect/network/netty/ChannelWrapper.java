@@ -54,11 +54,17 @@ public class ChannelWrapper implements Channel {
         this.source = channel;
     }
 
-    /** Before the close is handed to the event loop, where its caller is no longer on the stack. */
-    void noteCloseCaller() {
-        Context context = this.context;
-        if (context != null) {
-            context.noteCloseCaller();
+    /**
+     * For the diagnostic only, so nothing in it may stop a close. Not even a class that cannot be
+     * loaded any more, because the plugin was reloaded or the server stops.
+     */
+    void noteCloseCaller(boolean closing) {
+        try {
+            Context context = this.context;
+            if (context != null) {
+                context.noteCloseCaller(closing);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -167,13 +173,13 @@ public class ChannelWrapper implements Channel {
 
     @Override
     public ChannelFuture disconnect() {
-        noteCloseCaller();
+        noteCloseCaller(false);
         return source.disconnect();
     }
 
     @Override
     public ChannelFuture close() {
-        noteCloseCaller();
+        noteCloseCaller(false);
         return source.disconnect();
     }
 
@@ -200,13 +206,13 @@ public class ChannelWrapper implements Channel {
 
     @Override
     public ChannelFuture disconnect(ChannelPromise channelPromise) {
-        noteCloseCaller();
+        noteCloseCaller(false);
         return source.disconnect(channelPromise);
     }
 
     @Override
     public ChannelFuture close(ChannelPromise channelPromise) {
-        noteCloseCaller();
+        noteCloseCaller(false);
         return source.close(channelPromise);
     }
 

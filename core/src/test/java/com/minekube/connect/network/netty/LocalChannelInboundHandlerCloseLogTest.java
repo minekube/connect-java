@@ -1,6 +1,7 @@
 package com.minekube.connect.network.netty;
 
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -28,13 +29,17 @@ import io.netty.channel.DefaultEventLoopGroup;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.local.LocalAddress;
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -161,6 +166,68 @@ class LocalChannelInboundHandlerCloseLogTest {
         // A context hands the close to the event loop, where nobody but Netty is on the stack.
         String line = closeLineOf(server -> server.pipeline().firstContext().close());
         assertTrue(line.endsWith("closeInitiator=local_channel closedBy=unknown"), line);
+    }
+
+    /** A plugin that tidies up once the player is gone did not close anything. */
+    @Test
+    void whoClosesAnAlreadyClosedChannelIsNotNamed() throws Exception {
+        CountDownLatch tidiedUp = new CountDownLatch(1);
+        String line = closeLineOf(server -> {
+            server.closeFuture().addListener(closed -> {
+                SomePlugin.closeFromAnyThread(server);
+                tidiedUp.countDown();
+            });
+            server.pipeline().firstContext().close(); // from here, so nobody can be named
+        });
+        assertTrue(tidiedUp.await(5, TimeUnit.SECONDS));
+        assertTrue(line.endsWith("closedBy=unknown"), line);
+        assertEquals("unknown", context.closeCaller());
+    }
+
+    /**
+     * After a reload the plugin's class loader is closed while players are still connected through
+     * it. A class that was not needed before cannot be loaded any more then.
+     */
+    @Test
+    void aChannelClosesAlsoWhenTheDiagnosticCannotBeLoaded() throws Exception {
+        newHandler();
+        String diagnostic = CloseCaller.class.getName();
+        ClassLoader reloaded = new ClassLoader(getClass().getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (name.equals(diagnostic)) {
+                    throw new ClassNotFoundException(name);
+                }
+                if (!name.startsWith(ChannelWrapper.class.getPackageName() + ".")) {
+                    return super.loadClass(name, resolve);
+                }
+                Class<?> loaded = findLoadedClass(name);
+                if (loaded != null) {
+                    return loaded;
+                }
+                try (InputStream in = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
+                    byte[] code = in.readAllBytes();
+                    return defineClass(name, code, 0, code.length);
+                } catch (IOException e) {
+                    throw new ClassNotFoundException(name, e);
+                }
+            }
+        };
+        Constructor<?> newContext = reloaded.loadClass(LocalSession.Context.class.getName())
+                .getDeclaredConstructors()[0];
+        newContext.setAccessible(true);
+        Object session = newContext.newInstance(context.getPlayer(), context.getSpoofedAddress(),
+                context.getSessionProposal(), "endpoint", "org", context.getProtocol(), null);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        Channel wrapper = (Channel) reloaded.loadClass(ChannelWrapper.class.getName())
+                .getConstructor(Channel.class).newInstance(channel);
+        Method setContext = wrapper.getClass().getDeclaredMethod("setContext", session.getClass());
+        setContext.setAccessible(true);
+        setContext.invoke(wrapper, session);
+
+        wrapper.close();
+
+        assertFalse(channel.isOpen());
     }
 
     @Test
