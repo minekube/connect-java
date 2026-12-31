@@ -154,9 +154,13 @@ class LocalChannelInboundHandlerCloseLogTest {
      * Paper and plugins close the server's end, from any thread.
      */
     @Test
-    void localCloseNamesTheCodeThatClosedTheServersEnd() throws Exception {
+    void localCloseNamesTheCodeThatClosedTheServersEndFromAnyThread() throws Exception {
         assertClosedBy("SomePlugin.closeFromAnyThread(",
                 server -> SomePlugin.closeFromAnyThread(server.pipeline().channel()));
+    }
+
+    @Test
+    void localCloseNamesTheHandlerThatClosedTheServersEnd() throws Exception {
         assertClosedBy("SomePlugin.closeFromHandler(",
                 server -> server.eventLoop().execute(() -> SomePlugin.closeFromHandler(server)));
     }
@@ -301,7 +305,6 @@ class LocalChannelInboundHandlerCloseLogTest {
     }
 
     private LocalChannelInboundHandler newHandler() throws Exception {
-        tunnelHandler.set(null);
         Session session = bedrockV2Session();
         SessionProposal proposal = new SessionProposal(session, rejections::add);
         ConnectPlayer player = BedrockAdmissionCoordinator.playerFor(session);
