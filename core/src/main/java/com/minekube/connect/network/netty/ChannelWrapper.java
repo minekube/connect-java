@@ -54,6 +54,20 @@ public class ChannelWrapper implements Channel {
         this.source = channel;
     }
 
+    /**
+     * For the diagnostic only, so nothing in it may stop a close. Not even a class that cannot be
+     * loaded any more, because the plugin was reloaded or the server stops.
+     */
+    void noteCloseCaller(boolean closing) {
+        try {
+            Context context = this.context;
+            if (context != null) {
+                context.noteCloseCaller(closing);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     public SocketAddress localAddress() {
         return source.localAddress();
@@ -159,11 +173,13 @@ public class ChannelWrapper implements Channel {
 
     @Override
     public ChannelFuture disconnect() {
+        noteCloseCaller(false);
         return source.disconnect();
     }
 
     @Override
     public ChannelFuture close() {
+        noteCloseCaller(false);
         return source.disconnect();
     }
 
@@ -190,11 +206,13 @@ public class ChannelWrapper implements Channel {
 
     @Override
     public ChannelFuture disconnect(ChannelPromise channelPromise) {
+        noteCloseCaller(false);
         return source.disconnect(channelPromise);
     }
 
     @Override
     public ChannelFuture close(ChannelPromise channelPromise) {
+        noteCloseCaller(false);
         return source.close(channelPromise);
     }
 

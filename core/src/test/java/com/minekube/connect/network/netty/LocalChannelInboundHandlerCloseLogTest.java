@@ -1,5 +1,7 @@
 package com.minekube.connect.network.netty;
 
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -17,13 +19,30 @@ import com.minekube.connect.tunnel.TunnelConn;
 import com.minekube.connect.tunnel.Tunneler;
 import com.google.protobuf.ByteString;
 import com.minekube.connect.watch.SessionProposal;
+import io.netty.bootstrap.Bootstrap;
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.DefaultEventLoopGroup;
+import io.netty.channel.EventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.channel.local.LocalAddress;
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import minekube.connect.v1alpha1.WatchServiceOuterClass.Authentication;
 import minekube.connect.v1alpha1.WatchServiceOuterClass.GameProfile;
 import minekube.connect.v1alpha1.WatchServiceOuterClass.Player;
@@ -130,7 +149,162 @@ class LocalChannelInboundHandlerCloseLogTest {
         }
     }
 
+    /**
+     * What an operator needs most: which plugin closed the player. Over the real channel pair, since
+     * Paper and plugins close the server's end, from any thread.
+     */
+    @Test
+    void localCloseNamesTheCodeThatClosedTheServersEndFromAnyThread() throws Exception {
+        assertClosedBy("SomePlugin.closeFromAnyThread(",
+                server -> SomePlugin.closeFromAnyThread(server.pipeline().channel()));
+    }
+
+    @Test
+    void localCloseNamesTheHandlerThatClosedTheServersEnd() throws Exception {
+        assertClosedBy("SomePlugin.closeFromHandler(",
+                server -> server.eventLoop().execute(() -> SomePlugin.closeFromHandler(server)));
+    }
+
+    @Test
+    void aCloserThatCannotBeNamedIsUnknown() throws Exception {
+        // A context hands the close to the event loop, where nobody but Netty is on the stack.
+        String line = closeLineOf(server -> server.pipeline().firstContext().close());
+        assertTrue(line.endsWith("closeInitiator=local_channel closedBy=unknown"), line);
+    }
+
+    /** A plugin that tidies up once the player is gone did not close anything. */
+    @Test
+    void whoClosesAnAlreadyClosedChannelIsNotNamed() throws Exception {
+        CountDownLatch tidiedUp = new CountDownLatch(1);
+        String line = closeLineOf(server -> {
+            server.closeFuture().addListener(closed -> {
+                SomePlugin.closeFromAnyThread(server);
+                tidiedUp.countDown();
+            });
+            server.pipeline().firstContext().close(); // from here, so nobody can be named
+        });
+        assertTrue(tidiedUp.await(5, TimeUnit.SECONDS));
+        assertTrue(line.endsWith("closedBy=unknown"), line);
+        assertEquals("unknown", context.closeCaller());
+    }
+
+    /**
+     * After a reload the plugin's class loader is closed while players are still connected through
+     * it. A class that was not needed before cannot be loaded any more then.
+     */
+    @Test
+    void aChannelClosesAlsoWhenTheDiagnosticCannotBeLoaded() throws Exception {
+        newHandler();
+        String diagnostic = CloseCaller.class.getName();
+        ClassLoader reloaded = new ClassLoader(getClass().getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (name.equals(diagnostic)) {
+                    throw new ClassNotFoundException(name);
+                }
+                if (!name.startsWith(ChannelWrapper.class.getPackageName() + ".")) {
+                    return super.loadClass(name, resolve);
+                }
+                Class<?> loaded = findLoadedClass(name);
+                if (loaded != null) {
+                    return loaded;
+                }
+                try (InputStream in = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
+                    byte[] code = in.readAllBytes();
+                    return defineClass(name, code, 0, code.length);
+                } catch (IOException e) {
+                    throw new ClassNotFoundException(name, e);
+                }
+            }
+        };
+        Constructor<?> newContext = reloaded.loadClass(LocalSession.Context.class.getName())
+                .getDeclaredConstructors()[0];
+        newContext.setAccessible(true);
+        Object session = newContext.newInstance(context.getPlayer(), context.getSpoofedAddress(),
+                context.getSessionProposal(), "endpoint", "org", context.getProtocol(), null);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        Channel wrapper = (Channel) reloaded.loadClass(ChannelWrapper.class.getName())
+                .getConstructor(Channel.class).newInstance(channel);
+        Method setContext = wrapper.getClass().getDeclaredMethod("setContext", session.getClass());
+        setContext.setAccessible(true);
+        setContext.invoke(wrapper, session);
+
+        wrapper.close();
+
+        assertFalse(channel.isOpen());
+    }
+
+    @Test
+    void aTunnelCloseNamesNobodyOnTheServer() throws Exception {
+        String line = closeLineOf(server -> tunnelHandler.get().onClose());
+        assertTrue(line.endsWith("closeInitiator=tunnel_stream closedBy=-"), line);
+    }
+
+    private static final class SomePlugin {
+        static void closeFromAnyThread(Channel channel) {
+            channel.close();
+        }
+
+        static void closeFromHandler(Channel channel) {
+            channel.pipeline().firstContext().close();
+        }
+    }
+
+    private void assertClosedBy(String method, Consumer<Channel> close) throws Exception {
+        String line = closeLineOf(close);
+        assertTrue(line.contains("closeInitiator=local_channel closedBy="), line);
+        String closedBy = line.substring(line.indexOf("closedBy=") + "closedBy=".length());
+        assertTrue(closedBy.contains(method), line);
+        assertTrue(closedBy.startsWith(SomePlugin.class.getName()), line);
+        assertFalse(closedBy.contains("io.netty"), line);
+        assertFalse(closedBy.contains("/"), "no paths of the operator's disk: " + line);
+    }
+
+    /** The line for a session over the real channel pair, whose server end {@code close} closes. */
+    private String closeLineOf(Consumer<Channel> close) throws Exception {
+        LocalChannelInboundHandler handler = newHandler();
+        EventLoopGroup group = new DefaultEventLoopGroup(2);
+        try {
+            CompletableFuture<Channel> server = new CompletableFuture<>();
+            Channel listening = new ServerBootstrap()
+                    .group(group)
+                    .channel(LocalServerChannelWrapper.class)
+                    .childHandler(new ChannelInboundHandlerAdapter() {
+                        @Override
+                        public void channelActive(ChannelHandlerContext ctx) {
+                            server.complete(ctx.channel());
+                        }
+                    })
+                    .bind(LocalAddress.ANY).sync().channel();
+            Channel player = new Bootstrap()
+                    .group(group)
+                    .channel(LocalChannelWithSessionContext.class)
+                    .handler(new ChannelInitializer<LocalChannelWithSessionContext>() {
+                        @Override
+                        protected void initChannel(LocalChannelWithSessionContext channel) {
+                            channel.setContext(context);
+                            channel.pipeline().addLast(handler);
+                        }
+                    })
+                    .connect(listening.localAddress()).sync().channel();
+            Channel serverEnd = server.get(5, TimeUnit.SECONDS);
+            await().atMost(Duration.ofSeconds(5)).until(() -> tunnelHandler.get() != null);
+            int before = logger.matching("Connect local backend channel inactive").size();
+            close.accept(serverEnd);
+            assertTrue(player.closeFuture().await(5, TimeUnit.SECONDS), "the player's end must close too");
+            await().atMost(Duration.ofSeconds(5)).until(
+                    () -> logger.matching("Connect local backend channel inactive").size() > before);
+            return logger.matching("Connect local backend channel inactive").get(before);
+        } finally {
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS);
+        }
+    }
+
     private EmbeddedChannel startSession() throws Exception {
+        return new EmbeddedChannel(newHandler());
+    }
+
+    private LocalChannelInboundHandler newHandler() throws Exception {
         Session session = bedrockV2Session();
         SessionProposal proposal = new SessionProposal(session, rejections::add);
         ConnectPlayer player = BedrockAdmissionCoordinator.playerFor(session);
@@ -171,8 +345,7 @@ class LocalChannelInboundHandlerCloseLogTest {
 
         api = new SimpleConnectApi(logger);
         assertFalse(logger.isDebug(), "this test asserts the default (non-debug) logging path");
-        return new EmbeddedChannel(
-                new LocalChannelInboundHandler(context, logger, tunneler, api, null));
+        return new LocalChannelInboundHandler(context, logger, tunneler, api, null);
     }
 
     private static Session bedrockV2Session() {
