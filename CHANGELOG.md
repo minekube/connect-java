@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.4](https://github.com/minekube/connect-java/compare/0.16.3...0.16.4) (2026-12-31)
+
+
+### Bug Fixes
+
+* **core:** name the code that closes a player's local channel ([#202](https://github.com/minekube/connect-java/issues/202)) ([f7e2184](https://github.com/minekube/connect-java/commit/f7e21841ab58d76d0268d007f521921fa28f9848))
+
 ## [0.16.3](https://github.com/minekube/connect-java/compare/0.16.2...0.16.3) (2026-12-30)
 
 
