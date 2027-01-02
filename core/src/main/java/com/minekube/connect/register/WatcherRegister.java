@@ -71,11 +71,18 @@ public class WatcherRegister {
     @Inject private BedrockPrincipalReadiness bedrockPrincipalReadiness;
     @Inject private BedrockAdmissionCoordinator admissionCoordinator;
 
+    // One dropped watch stream is a normal transport event; reconnects usually
+    // recover within a second. Only log ERROR once consecutive attempts fail to
+    // reopen the watch, so self-healing drops stay quiet while real outages stay
+    // visible in the console.
+    private static final int WATCH_ERROR_LOG_THRESHOLD = 3;
+
     // volatile: written from injection thread (start/stop) and read from the
     // scheduler thread (retry) and OkHttp dispatcher (WatcherImpl callbacks).
     private volatile WebSocket ws;
     private volatile WatcherImpl watcher;
     private volatile boolean legacyWatchEnabled;
+    private int consecutiveWatchFailures;
     private ExponentialBackOff backOffPolicy;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean healthy = new AtomicBoolean();
@@ -90,6 +97,7 @@ public class WatcherRegister {
     public synchronized void start() {
         if (started.compareAndSet(false, true)) {
             legacyWatchEnabled = true;
+            consecutiveWatchFailures = 0;
             scheduler = Executors.newSingleThreadScheduledExecutor(
                     new DefaultThreadFactory("connect-watcher-scheduler", true));
             backOffPolicy = new ExponentialBackOff.Builder()
@@ -136,6 +144,7 @@ public class WatcherRegister {
         healthy.set(false);
         logger.info("Stopped watching for sessions");
         legacyWatchEnabled = false;
+        consecutiveWatchFailures = 0;
         if (retryFuture != null) {
             retryFuture.cancel(false);
             retryFuture = null;
@@ -204,6 +213,7 @@ public class WatcherRegister {
             return;
         }
         legacyWatchEnabled = false;
+        consecutiveWatchFailures = 0;
         if (retryFuture != null) {
             retryFuture.cancel(false);
             retryFuture = null;
@@ -342,12 +352,18 @@ public class WatcherRegister {
             if (!acceptTerminalEvent()) {
                 return;
             }
-            logger.error("Connection error with WatchService: " +
-                            t + (
-                            t.getCause() == null ? ""
-                                    : " (cause: " + t.getCause().toString() + ")"
-                    )
-            );
+            String detail = "Connection error with WatchService: " +
+                    t + (
+                    t.getCause() == null ? ""
+                            : " (cause: " + t.getCause().toString() + ")"
+                    );
+            int consecutiveFailures = recordWatchFailure();
+            if (consecutiveFailures >= WATCH_ERROR_LOG_THRESHOLD) {
+                logger.error(detail);
+            } else if (logger.isDebug()) {
+                logger.debug("{} (reconnecting; consecutive failures: {})",
+                        detail, consecutiveFailures);
+            }
             cancelResetBackOffTimer();
             retry();
         }
@@ -357,6 +373,7 @@ public class WatcherRegister {
             if (!acceptTerminalEvent()) {
                 return;
             }
+            recordWatchFailure();
             cancelResetBackOffTimer();
             retry();
         }
@@ -396,6 +413,7 @@ public class WatcherRegister {
                 if (shouldIgnoreTerminalEvent()) {
                     return false;
                 }
+                consecutiveWatchFailures = 0;
                 healthy.set(true);
                 return true;
             }
@@ -413,6 +431,12 @@ public class WatcherRegister {
 
         private boolean shouldIgnoreTerminalEvent() {
             return ignoreTerminalEvents || !legacyWatchEnabled || !started.get();
+        }
+
+        private int recordWatchFailure() {
+            synchronized (WatcherRegister.this) {
+                return ++consecutiveWatchFailures;
+            }
         }
     }
 }

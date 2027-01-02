@@ -44,6 +44,7 @@ import com.minekube.connect.watch.SessionProposal;
 import com.minekube.connect.watch.WatchBootstrap;
 import com.minekube.connect.watch.WatchClient;
 import com.minekube.connect.watch.Watcher;
+import java.io.EOFException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
@@ -447,6 +448,52 @@ class WatcherRegisterTest {
     }
 
     @Test
+    void repeatedRecoveredWatchDropsNeverLogError() throws Exception {
+        Fixture fixture = newFixture();
+        ConnectLogger logger = (ConnectLogger) getField(fixture.register, "logger");
+        List<String> errors = captureErrors(logger);
+        register = fixture.register;
+        register.start();
+        currentWatcher(register).onOpen(emptyBootstrap());
+
+        for (int i = 0; i < 3; i++) {
+            currentWatcher(register).onError(new EOFException("idle drop " + i));
+
+            invokeWatch(register);
+            currentWatcher(register).onOpen(emptyBootstrap());
+            assertTrue(register.isHealthy());
+        }
+
+        assertTrue(errors.isEmpty(),
+                "recovered WatchService drops must not log ERROR, got: " + errors);
+    }
+
+    @Test
+    void sustainedWatchOutageLogsErrorAfterConsecutiveFailedAttempts() throws Exception {
+        Fixture fixture = newFixture();
+        ConnectLogger logger = (ConnectLogger) getField(fixture.register, "logger");
+        List<String> errors = captureErrors(logger);
+        register = fixture.register;
+        register.start();
+        currentWatcher(register).onOpen(emptyBootstrap());
+
+        currentWatcher(register).onError(new EOFException("first drop"));
+        invokeWatch(register);
+        currentWatcher(register).onError(new EOFException("reconnect 1 failed"));
+        assertTrue(errors.isEmpty(),
+                "two consecutive failures should still be quiet, got: " + errors);
+
+        invokeWatch(register);
+        currentWatcher(register).onError(new EOFException("reconnect 2 failed"));
+
+        assertEquals(1, errors.size(),
+                "expected one ERROR once the watch stays down, got: " + errors);
+        assertTrue(errors.get(0).contains("Connection error with WatchService"),
+                "ERROR must keep the established message, got: " + errors.get(0));
+        assertTrue(errors.get(0).contains("EOFException"), errors.get(0));
+    }
+
+    @Test
     void watcherHealthBecomesUnhealthyWhenStopped() throws Exception {
         Fixture fixture = newFixture();
         register = fixture.register;
@@ -694,6 +741,30 @@ class WatcherRegisterTest {
         Field field = WatcherRegister.class.getDeclaredField(fieldName);
         field.setAccessible(true);
         return field.get(register);
+    }
+
+    private static void invokeWatch(WatcherRegister register) throws Exception {
+        Method method = WatcherRegister.class.getDeclaredMethod("watch");
+        method.setAccessible(true);
+        method.invoke(register);
+    }
+
+    private static Watcher currentWatcher(WatcherRegister register) throws Exception {
+        return (Watcher) getField(register, "watcher");
+    }
+
+    private static List<String> captureErrors(ConnectLogger logger) {
+        List<String> errors = new ArrayList<>();
+        doAnswer(invocation -> {
+            Object[] raw = invocation.getRawArguments();
+            if (raw.length > 1 && raw[1] instanceof Object[] args) {
+                errors.add(MessageFormatter.format((String) raw[0], args));
+            } else {
+                errors.add(String.valueOf(raw[0]));
+            }
+            return null;
+        }).when(logger).error(anyString(), any(Object[].class));
+        return errors;
     }
 
     private static void invokeRetry(WatcherRegister register) throws Exception {
