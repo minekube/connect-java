@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.5](https://github.com/minekube/connect-java/compare/0.16.4...0.16.5) (2027-01-02)
+
+
+### Bug Fixes
+
+* **core:** stop logging recovered WatchService drops as ERROR ([#204](https://github.com/minekube/connect-java/issues/204)) ([0350efd](https://github.com/minekube/connect-java/commit/0350efd89076bdea33d61c5d9b2f2721119b70f8))
+
 ## [0.16.4](https://github.com/minekube/connect-java/compare/0.16.3...0.16.4) (2026-12-31)
 
 
